@@ -1,0 +1,237 @@
+---
+title: "Diabetes Predictive Analysis1"
+author: "Haley Harleman"
+date: "2025-07-03"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## About
+
+CMS requires medical centers to report certain outcomes for Medicare patients. The Diabetes/Glycemic Status measure reports Medicare patients diagnosed with diabetes that have an A1C over 9% at the last time of measurement during the annual period. This model predicts which patients are likely to fall in the measure (with lower A1C).
+
+This data can be used by case managers to target patients we predict are likely to fall out of the measure. They can also assess risk by inputting a patient's unique predictors to product a prediction outcome.
+
+## R Markdown
+
+Install the packages and libraries.
+
+```{r libs}
+library(DBI)
+library(odbc)
+library(caret)
+library(glmnet)
+library(pROC)
+```
+
+## Connect to the server/database
+
+Connect to the local database and read the diabetes_patients table. This table was generated using ChatGPT and will be used for training and testing data. It contains 10,000 patients--5,000 patients are flagged as being above 9% A1C at the end of the year. The remaining 5,000 patients are flagged as being below 9% A1C at the end of the year.
+
+-   mrn -- The unique patient identification number. This is removed and has no impact on a patient's A1C.
+
+-   age -- The age of the patient 18-89.
+
+-   gender -- Female or Male
+
+-   alcohol - Level of alcohol consumption: abstaining, moderate, binge, heavy drinking
+
+-   smoker -- Smoking status: non-smoker, current smoker, former smoker
+
+-   bmi -- The patient's last reported BMI
+
+-   dietitian -- 0/1 If a patient had a dietitian visit within the last year.
+
+-   mental_illness -- 0/1 If the patient was diagnosis with depression or bipolar with the measurement period or prescribed an antispychotic.
+
+-   hypertension - 0/1 If the patient was diagnosed with hypertention.
+
+-   dx_code -- The diagnosis code. E10.21, E10.22, E10.29, E10.65, E10.9, E11.21, E11.22, E11.29, E11.65, or E11.9
+
+-   dx_duration -- The length of diabetes diagnosis (formatted as 1.4 years)
+
+-   drug_prescribed -- The class of drug the patient is prescribed: Insulin, Metformin, GLP-1 Agonist, or SGLT2 Inhibitor. If no drug is taken, this field is reported as Lifestyle Only.
+
+-   med_adherence -- The medication adherence rate.
+
+-   pc_visits - The number of visits (non-ED) within the last year.
+
+-   ed_visits - The number of ED visits within the last year.
+
+-   missed_visits -- The number of missed visits within the last year.
+
+-   first_a1c -- The patient's first A1C value at the beginning of the year. Categories: \< 6%, 6-8%, 8-10%, \>10% or not reported.
+
+-   a1c_below_9_flag -- The actual indicator to determine if the patient fell above or below the 9% threshold. This is compared to the prediction for accuracy.
+
+```{r connection, echo=FALSE}
+con <- dbConnect(odbc(),
+                 Driver   = "SQL Server",
+                 Server   = "HALEY",
+                 Database = "diabetes",
+                 Trusted_Connection = "Yes")    # Use Windows Authentication
+df <- dbReadTable(con, "diabetes_patients")
+
+head(df)
+
+unique(df$gender)
+```
+
+## Categorical Data
+
+Factor categorical variables. This will return individual columns as binary indicators for each value.
+
+```{r categorial_data, echo=FALSE}
+df$gender <- factor(df$gender)
+df$alcohol <- factor(df$alcohol)
+df$smoker <- factor(df$smoker)
+df$drug_prescribed <- factor(df$drug_prescribed)
+df$dx_code <- factor(df$dx_code)
+df$first_a1c <- factor(df$first_a1c)
+
+```
+
+## Binary Data
+
+glmnet interprets binary data as numeric. The following converts the binary data to categorical by factoring.
+
+```{r binary}
+# Suppose these are your binary columns
+binary_vars <- c("dietitian_visit",	"mental_illness",	"hypertention")
+
+# Convert them to factors
+df[binary_vars] <- lapply(df[binary_vars], factor)
+```
+
+## Predictors
+
+All columns except mrn and the final indicator, a1c_below_9_flag. There are 16 variables.
+
+```{r predictors, echo=FALSE}
+predictors <- setdiff(names(df), c("mrn", "a1c_below_9_flag"))
+predictors
+```
+
+## Features and Labels
+
+Separate the dataset into X features/predictors and y outcome. Model.matrix builds your feature matrix. It automatically one-hot-encodes the categorical factors. The [-1] drops the intercept.
+
+```{r xy, echo=FALSE}
+X <- model.matrix(a1c_below_9_flag ~ ., data = df[, c(predictors, "a1c_below_9_flag")])[,-1]
+y <- df$a1c_below_9_flag
+
+```
+
+## Test and Training Set
+
+```{r test_train}
+set.seed(42)  # for reproducibility
+
+trainIndex <- createDataPartition(y, p = 0.8, list = FALSE)
+
+# Split features and labels
+X_train <- X[trainIndex, ]
+X_test  <- X[-trainIndex, ]
+y_train <- y[trainIndex]
+y_test  <- y[-trainIndex]
+
+#table(y_train)
+
+```
+
+## Create Lasso Regression Model
+
+In cv.glmnet(), cross-validation is used to choose the best value of lambda (the regularization strength), which directly impacts model complexity and performance. This prevents overfitting and averages the performance across multiple splits. Family = binomial to return 0/1 as the outcome. Alpha = 1 refers to the lasso L1 penalty. It shrinks coefficients to exactly 0 which is useful for feature selection.
+
+```{r model}
+lasso_model <- cv.glmnet(X_train, y_train, family = "binomial", alpha = 1, nfolds = 10)
+setwd("C:/Users/haley/OneDrive/Documents/GitHub Projects/Diabetes A1C") #where to place the model
+saveRDS(lasso_model, "lasso_model.rds") #save the model
+```
+
+## Feature Selection
+
+Determine which features have a positive, negative, weak or strong correlation with the outcome.
+
+Positive coefficients are more impactful towards a patient seeing a lower A1C (our goal). Heavy alcohol consumption is the most significant factor contributing to an A1C above 9%. Visiting a dietitian is the most significant factor contributing to an A1C below 9%.
+
+### Statistically, what can patients do to lower their A1C?
+
+-   Younger patients have a lower A1C.
+
+-   Female patients have slightly better A1C compared to males.
+
+-   Consume less alcohol and refrain from smoking.
+
+-   Visit a dietitian. This is the most significant factor.
+
+-   Patients without mental illness and hypertention have lower A1C.
+
+-   Take diabetes drugs of any kind. However, Metformin has the most significant impact on lowering A1C.
+
+-   Adhere to medications as directed.
+
+-   Visit primary care providers to address health issues rather than missing visits or being admitted to the ER when health issues progress into something more serious.
+
+-   Patients with an already low A1C are more likely to maintain a low A1C.
+
+```{r coef}
+coef(lasso_model, s = "lambda.min")
+```
+
+## Probabilities
+
+Now, compare the accuracy of the model. Lambda.min is the best penalty for cross validation. Pred_probs returns the probability the test patient will have an A1C below 9%.
+
+The model only classifies a patient as 1 (predicted to have an A1C below 9%) if the model is at least 95% confident. 95% is a very strict threshold only used for example purposes in this dataset/model.
+
+The model accuracy is 99.74%. This is very good (probably too good). Real world data (not generated by ChatGPT) will likely result in a lower accuracy.
+
+```{r prob}
+pred_probs <- predict(lasso_model, newx = X_test, s = "lambda.min", type = "response")
+pred_class <- ifelse(pred_probs > 0.95, 1, 0)
+#pred_class
+
+accuracy <- mean(pred_class == y_test)
+cat("Model Accuracy:", round(accuracy * 100, 2), "\n")
+```
+
+## Confusion Matrix
+
+All of the patients identified as A1C below 9% did have an A1C below 9% by the end of the measurement period. However, there were 5 patients false negatives (FN) incorrectly identified as falling above 9% than actually were below 9%.
+
+In this model, we prefer more false negatives than false positives because there is a high cost of falsely predicting the patient has an A1C below 9%.
+
+```{r conf_matrix}
+library(ggplot2)
+
+# Compute the confusion matrix
+conf_matrix <- table(Predicted = pred_class, Actual = y_test)
+
+# Convert to a data frame for ggplot
+cm_df <- as.data.frame(conf_matrix)
+colnames(cm_df) <- c("Predicted", "Actual", "Count")
+
+# Plot
+ggplot(cm_df, aes(x = Actual, y = Predicted)) +
+  geom_tile(aes(fill = Count), color = "white") +
+  geom_text(aes(label = Count), vjust = 0.5, size = 6) +
+  scale_fill_gradient(low = "lightblue", high = "steelblue") +
+  labs(title = "Confusion Matrix", x = "Actual", y = "Predicted") +
+  theme_minimal()
+
+```
+## Plot Probabilites
+```{r probs_plot}
+hist(pred_probs, breaks = 50, main = "Predicted Probability Distribution", xlab = "Predicted Probability")
+
+```
+
+
+```{r debug}
+#colnames(X_train)  # or whatever your training matrix was
+```
+
